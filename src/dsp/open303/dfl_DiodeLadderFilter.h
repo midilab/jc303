@@ -198,6 +198,7 @@ namespace dfl
     /** Causes the filter to re-calculate the coefficients. */
     INLINE void calculateCoefficients();       // all of them (any setter but the cutoff)
     INLINE void updateStaticCoefficients();    // the part that does not follow the cutoff
+    INLINE void updateResonanceCoefficients(); // its resonance, drive and quality part (setResonance)
     INLINE void updateCutoffCoefficients();    // the part that does (setCutoff)
 
     /** Implements the waveshaping nonlinearity. */
@@ -289,9 +290,10 @@ namespace dfl
     double tapMix[5][5] = {};
     double tapW[5] = {};
     double tapRho = 0.0;          // the rho of the last cutoff update, for a deferred updateTapMix
+    bool   cutoffStale = false;   // a deferred setResonance: the next setCutoff updates the cutoff part
     bool   tapMixStale = true;    // tapMix / tapW lag the cutoff (not computed in LP)
     double loadGl = 0.0;          // the coupling pole's prewarped rate (updateStaticCoefficients)
-    int    knAi = 0, knFi = 0;    // the K table's pot and Filter Feedback cells and fractions (updateStaticCoefficients)
+    int    knAi = 0, knFi = 0;    // the K table's pot and Filter Feedback cells and fractions (update*Coefficients)
     double knAf = 0.0, knFf = 0.0;
     static constexpr double KN_AN[7] = { 0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0 };   // the K table's pot axis
     void updateTapMix(double rho);
@@ -479,7 +481,7 @@ namespace dfl
 
   INLINE void DiodeLadderFilter::setCutoff(double newCutoff, bool updateCoefficients)
   {
-    if( newCutoff != cutoff )
+    if( newCutoff != cutoff || cutoffStale )
     {
       if( newCutoff < 200.0 )
         cutoff = 200.0;
@@ -497,9 +499,12 @@ namespace dfl
   {
     // newResonance is already skewed (0-1 range) from Open303
     resonance = newResonance;
+    updateResonanceCoefficients();
 
     if( updateCoefficients == true )
-      calculateCoefficients();
+      updateCutoffCoefficients();
+    else
+      cutoffStale = true;
   }
 
   INLINE void DiodeLadderFilter::calculateCoefficients()
@@ -511,7 +516,7 @@ namespace dfl
   INLINE void DiodeLadderFilter::updateStaticCoefficients()
   {
     // everything that does not follow the cutoff (the envelope modulates it every sample): sample rate, Filter
-    // Feedback, resonance pot, drive, quality
+    // Feedback, then updateResonanceCoefficients
     envA = 1.0 - std::exp(-1000.0 / (TENSION_ENV_MS * sampleRate));
     unMeanA = 1.0 - std::exp(-2.0 * M_PI * UN_MEAN_HZ / sampleRate);
     loadGl = std::tan(PI * std::min(getCouplingPoleHz(), 0.45 * sampleRate) / sampleRate);
@@ -526,14 +531,20 @@ namespace dfl
     }
     shelfRatio = NET_SHELF_ZERO / NET_POLE[NET_N - 1];
 
-    const double pot = getResonancePot();
-    int ai = 0; while (ai < 5 && KN_AN[ai + 1] < pot) ++ai;
-    knAi = ai;
-    knAf = std::clamp((pot - KN_AN[ai]) / (KN_AN[ai + 1] - KN_AN[ai]), 0.0, 1.0);
     static const double FN[3] = { 57.5, FEEDBACK_DEFAULT, 268.0 };
     const double lf = std::log(std::clamp(feedbackHpFreq, FN[0], FN[2]));
     knFi = (lf < std::log(FN[1])) ? 0 : 1;
     knFf = (lf - std::log(FN[knFi])) / (std::log(FN[knFi + 1]) - std::log(FN[knFi]));
+
+    updateResonanceCoefficients();
+  }
+
+  INLINE void DiodeLadderFilter::updateResonanceCoefficients()
+  {
+    const double pot = getResonancePot();
+    int ai = 0; while (ai < 5 && KN_AN[ai + 1] < pot) ++ai;
+    knAi = ai;
+    knAf = std::clamp((pot - KN_AN[ai]) / (KN_AN[ai + 1] - KN_AN[ai]), 0.0, 1.0);
 
     // Drive level compensation (see DT_* above)
     {
@@ -575,6 +586,7 @@ namespace dfl
 
   INLINE void DiodeLadderFilter::updateCutoffCoefficients()
   {
+    cutoffStale = false;
     // Bilinear transform, prewarped at the cutoff (the resonant peak) rather than the stage rate, so the peak
     // frequency does not depend on the sample rate (stage rate tuned to the circuit's ladder core, see CUTOFF_TUNING)
     double gCoeff = CUTOFF_TUNING * tan(PI * cutoff / sampleRate);
