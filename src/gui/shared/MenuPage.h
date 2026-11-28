@@ -70,8 +70,9 @@ public:
         juce::Array<Item> items;
     };
 
-    MenuPage(juce::AudioProcessorValueTreeState& vts, const juce::Array<Page>& pages)
-        : valueTreeState(vts), pageList(pages)
+    MenuPage(juce::AudioProcessorValueTreeState& vts, const juce::Array<Page>& pages,
+             juce::CriticalSection* stateLockToUse = nullptr)
+        : valueTreeState(vts), stateLock(stateLockToUse), pageList(pages)
     {
         customFont = juce::Font(juce::Typeface::createSystemTypefaceFor(BinaryData::PressStart2PRegular_ttf, BinaryData::PressStart2PRegular_ttfSize));
         customFont.setHeight(12.0f);
@@ -398,7 +399,10 @@ public:
     {
         if (slot < 0 || slot >= numAssignableSlots)
             return;
-        valueTreeState.state.setProperty(modKnobIds[slot], paramID, nullptr);
+        {
+            const juce::ScopedLock sl (stateLock != nullptr ? *stateLock : defaultStateLock());
+            valueTreeState.state.setProperty(modKnobIds[slot], paramID, nullptr);
+        }
         if (assignableSlots[slot].id == paramID)
             return;
         assignableSlots[slot].id = paramID;
@@ -408,13 +412,18 @@ public:
     // Picks up assignments changed outside the menu (a preset load, a restored session); polled by the theme.
     void syncAssignablesFromState()
     {
+        juce::String ids[numAssignableSlots];
+        {
+            const juce::ScopedLock sl (stateLock != nullptr ? *stateLock : defaultStateLock());
+            for (int i = 0; i < numAssignableSlots; ++i)
+                ids[i] = valueTreeState.state.getProperty(modKnobIds[i],
+                                                          defaultModKnobs[i]).toString();
+        }
         for (int i = 0; i < numAssignableSlots; ++i)
         {
-            const juce::String id = valueTreeState.state.getProperty(modKnobIds[i],
-                                                                     defaultModKnobs[i]).toString();
-            if (assignableSlots[i].id != id)
+            if (assignableSlots[i].id != ids[i])
             {
-                assignableSlots[i].id = id;
+                assignableSlots[i].id = ids[i];
                 rebindAssignable(i);
             }
         }
@@ -447,6 +456,62 @@ public:
         return param == nullptr ? -1.0f : param->getValue() * 100.0f;
     }
 
+    // Short names for the two mod knobs, keyed by parameter id. The full labels
+    // stay in the LCD menu; these fit the 121 px gap between the knobs.
+    static juce::String modShortLabel (const juce::String& id)
+    {
+        static const std::pair<const char*, const char*> shortLabels[]
+        {
+            { "filterType",      "Fltr Model" },
+            { "filterMorph",     "Fltr Morph" },
+            { "filterQuality",   "Fltr Qlty" },
+            { "filterTension",   "Fltr Tens" },
+            { "filterDrive",     "Fltr Sat" },
+            { "filterBias",      "Fltr Bias" },
+            { "filterRail",      "Fltr Rail" },
+            { "filterFm",        "Fltr FM" },
+            { "resTrim",         "Fltr Res" },
+            { "bassComp",        "Fltr Bass" },
+            { "feedbackFilter",  "Fltr Fdbk" },
+            { "oscModel",        "Osc Model" },
+            { "squareModel",     "Sqr Model" },
+            { "sqrDriver",       "Sqr Drive" },
+            { "junoWave",        "Juno Wave" },
+            { "superDetune",     "Sup Detune" },
+            { "superMix",        "Super Mix" },
+            { "shaperMode",      "Shpr Mode" },
+            { "shapeDrift",      "Shpr Drift" },
+            { "shaperSplit",     "Fmt Split" },
+            { "subOscGain",      "Sub Osc" },
+            { "subOscBlend",     "Sub Octave" },
+            { "normalDecay",     "Norm Decay" },
+            { "accentDecay",     "Acc Decay" },
+            { "accentSweep",     "Acc Sweep" },
+            { "softAttack",      "Soft Atk" },
+            { "slideTime",       "Slide Time" },
+            { "lfoRate",         "LFO Rate" },
+            { "lfoDepth",        "LFO Depth" },
+            { "lfoWaveform",     "LFO Wave" },
+            { "lfoDestination",  "LFO Dest" },
+            { "lfoPhase",        "LFO Phase" },
+            { "lfoSync",         "LFO Sync" },
+            { "lfoContour",      "LFO Cntr" },
+            { "modSlot2Dest",    "Env Dest" },
+            { "modSlot2Amount",  "Env Amount" },
+            { "modSlot3Source",  "Mod3 Src" },
+            { "modSlot3Dest",    "Mod3 Dst" },
+            { "modSlot3Amount",  "Mod3 Amt" },
+            { "modSlot4Source",  "Mod4 Src" },
+            { "modSlot4Dest",    "Mod4 Dst" },
+            { "modSlot4Amount",  "Mod4 Amt" },
+        };
+
+        for (const auto& entry : shortLabels)
+            if (id == entry.first)
+                return entry.second;
+        return {};
+    }
+
     juce::String assignableLabel(int slot) const
     {
         if (slot < 0 || slot >= numAssignableSlots)
@@ -457,7 +522,10 @@ public:
         for (auto& pg : pageList)
             for (auto& it : pg.items)
                 if (it.id == id)
-                    return labelOf(it).toUpperCase();
+                {
+                    const auto shortName = modShortLabel (it.id);
+                    return (shortName.isNotEmpty() ? shortName : labelOf(it)).toUpperCase();
+                }
         if (auto* p = valueTreeState.getParameter(id))   // a main-panel knob such as Cutoff
             return p->getName(32).toUpperCase();
         return {};
@@ -465,17 +533,37 @@ public:
 
     // Fired when a slot is (re)bound so a theme can refresh anything extra.
     std::function<void(int)> onAssignableChanged;
-    
+
     std::function<void (const juce::String&)> onMidiLearn;     // ID parametro -> avvia il learn
     std::function<void()> onMidiLearnCancel;
     std::function<juce::String()> getLearnTarget;
     std::function<int (const juce::String&)> getMappedCC;      // -1 = nessuno
     std::function<void (const juce::String&)> onMidiClear;
     std::function<void()> onMidiResetDefaults;
-    
+
+    // Called on whichever thread changed the parameter. Under CLAP that is often the audio
+    // thread, inside process(): clap-juce-extensions notifies parameter listeners
+    // synchronously there. Nothing below may run on it, since it edits components and calls
+    // the editor's actions, so off the message thread this only raises a flag that
+    // handleParameterChanges() picks up from the editor's timer.
     void parameterChanged(const juce::String& parameterID, float newValue) override
     {
         ignoreUnused(parameterID, newValue);
+        if (juce::MessageManager::existsAndIsCurrentThread())
+            applyParameterChange();
+        else
+            parameterChangePending.store(true, std::memory_order_release);
+    }
+
+    // Message thread: apply a change parameterChanged() flagged from another thread.
+    void handleParameterChanges()
+    {
+        if (parameterChangePending.exchange(false, std::memory_order_acq_rel))
+            applyParameterChange();
+    }
+
+    void applyParameterChange()
+    {
         refreshAssignableEnabled();
         if (isHidden(currentItem()))
         {
@@ -512,6 +600,9 @@ void timerCallback() override
     }
 
 private:
+    // Raised by parameterChanged() off the message thread, cleared by handleParameterChanges().
+    std::atomic<bool> parameterChangePending { false };
+
     enum class State { idle, naming, confirmDelete, feedback };
 
     bool isIdle() const { return state == State::idle; }
@@ -1232,6 +1323,14 @@ public:
 
 private:
     juce::AudioProcessorValueTreeState& valueTreeState;
+    juce::CriticalSection* stateLock = nullptr;
+
+    // Only used when the owner passes no lock (no such caller today).
+    static juce::CriticalSection& defaultStateLock()
+    {
+        static juce::CriticalSection lock;
+        return lock;
+    }
     juce::Array<Page> pageList;
     juce::StringArray paramIDs;
     AssignableSlot assignableSlots[numAssignableSlots];

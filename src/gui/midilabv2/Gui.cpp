@@ -38,7 +38,8 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     addAndMakeVisible(switchOverdriveButton = createSwitch());
     //addAndMakeVisible(ledOverdriveButton = createLed("switchOverdriveState"));
     // overdrive model select component
-    addAndMakeVisible(menuPage = new MenuPage(valueTreeState, MenuPage::buildPages(processorRef.getModelListNames())));
+    menuPage = std::make_unique<MenuPage>(valueTreeState, MenuPage::buildPages(processorRef.getModelListNames()), &processorRef.getStateLock());
+    addAndMakeVisible(*menuPage);
     addAndMakeVisible(seqKeyboard = new SeqKeyboard(48));
 
     // generative sequencer controls
@@ -112,7 +113,7 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         menuPage->onCurrentItemChanged = [editorSaver] (float v)
         {
             auto* editor = editorSaver.getComponent();
-            if (editor == nullptr)
+            if (editor == nullptr || editor->menuPage == nullptr)
                 return;
             const bool editable = (v >= 0.0f);
             const bool stepable = editable || editor->menuPage->currentItemIsAction();
@@ -327,10 +328,21 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
     // transport, MIDI clock or note-trigger, which leaves the param value stale
     // and makes a later click a no-op.  The timer keeps the LED synced to
     // seq.isRunning(), so every click here always emits a fresh command.
+    seqPlayButton->setTooltip("Play / Stop\nHost or MIDI Clock sync follows the external transport.");
     seqPlayButton->onClick = [this]
     {
+        auto& seq = processorRef.getSequencer();
         if (seqPlayButton->getToggleState())
-            processorRef.getSequencer().setReversePlayback(false);
+        {
+            // Host / MIDI Clock sync: there is nothing to play until the external
+            // clock runs. Stay off instead of going red and silent.
+            if (seq.getSyncMode() != AcidSequencer303::SyncMode::Internal && ! seq.getClockAlive())
+            {
+                seqPlayButton->setToggleState(false, juce::dontSendNotification);
+                return;
+            }
+            seq.setReversePlayback(false);
+        }
         processorRef.seqCommand(seqPlayButton->getToggleState()
                                     ? JC303::SeqCommand::Play
                                     : JC303::SeqCommand::Stop);
@@ -343,7 +355,7 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
         {
             seq.setReversePlayback(! seq.getReversePlayback());
         }
-        else
+        else if (seq.getSyncMode() == AcidSequencer303::SyncMode::Internal || seq.getClockAlive())
         {
             seq.setReversePlayback(true);
             processorRef.seqCommand(JC303::SeqCommand::Play);
@@ -465,6 +477,10 @@ JC303Editor::JC303Editor (JC303& p, juce::AudioProcessorValueTreeState& vts)
 JC303Editor::~JC303Editor()
 {
     stopTimer();
+    // Deleting the menu page is what unregisters its parameter listeners. Leaked, it kept
+    // receiving parameter changes after the window closed, and its actions called into this
+    // editor once it was freed: a segfault in process() at the next host parameter event.
+    menuPage.reset();
     tuningSlider->removeMouseListener(&tuningKnobMouse);
     
         for (auto* s : std::initializer_list<juce::Slider*> { waveformSlider, cutoffFreqSlider, resonanceSlider, envelopModSlider, decaySlider, accentSlider, volumeSlider,overdriveLevelSlider, overdriveDryWetSlider, modAssign1, modAssign2 })   // MIDI-CC [27]
@@ -497,8 +513,13 @@ bool JC303Editor::keyPressed (const juce::KeyPress& key)
     if (! standalone && static_cast<int>(*valueTreeState.getRawParameterValue("seqSyncMode")) != 0)
         return false;
 
-    if (auto* playParam = valueTreeState.getParameter("seqPlayState"))
-        playParam->setValueNotifyingHost(valueTreeState.getRawParameterValue("seqPlayState")->load() > 0.5f ? 0.0f : 1.0f);
+    // Space drives the sequencer command channel, like the Play button: the
+    // seqPlayState parameter can be stale when the host/note/MIDI started it.
+    auto& seq = processorRef.getSequencer();
+    if (seq.isRunning())
+        processorRef.seqCommand (JC303::SeqCommand::Stop);
+    else if (seq.getSyncMode() == AcidSequencer303::SyncMode::Internal || seq.getClockAlive())
+        processorRef.seqCommand (JC303::SeqCommand::Play);
     return true;
 }
 
@@ -518,23 +539,28 @@ void JC303Editor::showTuningMenu()
 {
     juce::PopupMenu menu;
     menu.addSectionHeader(processorRef.getTuningName());
-    menu.addItem("Load .tun...", [this] { chooseTuningFile(); });
-    menu.addItem("Reset to 12-TET", processorRef.isCustomTuningActive(), false, [this] { processorRef.resetTuning(); });
-    
+    // The async menu outlives this editor if the host closes the window while it is open.
+    const auto editorSaver = juce::Component::SafePointer<JC303Editor>(this);
+    menu.addItem("Load .tun...", [editorSaver] { if (auto* editor = editorSaver.getComponent()) editor->chooseTuningFile(); });
+    menu.addItem("Reset to 12-TET", processorRef.isCustomTuningActive(), false, [editorSaver] { if (auto* editor = editorSaver.getComponent()) editor->processorRef.resetTuning(); });
+
     menu.addSeparator();
     {
         const bool learning = processorRef.getMidiLearnTarget() == "tuning";
         menu.addItem (learning ? "Learning... move a CC knob" : "MIDI Learn", true, learning,
-                      [this, learning]
+                      [editorSaver, learning]
                       {
-                          if (learning) processorRef.midiLearnCancel();
-                          else          processorRef.midiLearnStart ("tuning");
+                          auto* editor = editorSaver.getComponent();
+                          if (editor == nullptr)
+                              return;
+                          if (learning) editor->processorRef.midiLearnCancel();
+                          else          editor->processorRef.midiLearnStart ("tuning");
                       });
         const int cc = processorRef.getMappedCC ("tuning");
         menu.addItem (cc >= 0 ? "Clear MIDI mapping (CC " + juce::String (cc) + ")" : juce::String ("Clear MIDI mapping"),
-                      cc >= 0, false, [this] { processorRef.clearCCMapping ("tuning"); });
+                      cc >= 0, false,
+                      [editorSaver] { if (auto* editor = editorSaver.getComponent()) editor->processorRef.clearCCMapping ("tuning"); });
     }
-    
     menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(tuningSlider));
 }
 
@@ -560,20 +586,26 @@ void JC303Editor::chooseTuningFile()
 void JC303Editor::showKnobMenu (juce::Slider* knob, const juce::String& paramID)
 {
     juce::PopupMenu menu;
+    const auto editorSaver = juce::Component::SafePointer<JC303Editor>(this);   // the menu outlives the editor if the host closes the window
     const bool learning = processorRef.getMidiLearnTarget() == paramID;
     const int cc = processorRef.getMappedCC (paramID);
     menu.addItem (learning ? "Learning... move a CC knob" : "MIDI Learn", true, learning,
-                  [this, paramID, learning]
+                  [editorSaver, paramID, learning]
                   {
-                      if (learning) processorRef.midiLearnCancel();
-                      else          processorRef.midiLearnStart (paramID);
+                      auto* editor = editorSaver.getComponent();
+                      if (editor == nullptr)
+                          return;
+                      if (learning) editor->processorRef.midiLearnCancel();
+                      else          editor->processorRef.midiLearnStart (paramID);
                   });
     menu.addItem (cc >= 0 ? "Clear MIDI mapping (CC " + juce::String (cc) + ")" : juce::String ("Clear MIDI mapping"),
-                  cc >= 0, false, [this, paramID] { processorRef.clearCCMapping (paramID); });
-    
+                  cc >= 0, false,
+                  [editorSaver, paramID] { if (auto* editor = editorSaver.getComponent()) editor->processorRef.clearCCMapping (paramID); });
+
     menu.addSeparator();
-    menu.addItem ("Reset all MIDI mappings to defaults", [this] { processorRef.resetCCMappingToDefaults(); });
-    
+    menu.addItem ("Reset all MIDI mappings to defaults",
+                  [editorSaver] { if (auto* editor = editorSaver.getComponent()) editor->processorRef.resetCCMappingToDefaults(); });
+
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (knob));
 }
 
@@ -585,6 +617,9 @@ void JC303Editor::resized()
 void JC303Editor::timerCallback()
 {
     auto& seq = processorRef.getSequencer();
+    if (menuPage == nullptr)
+        return;
+    menuPage->handleParameterChanges();
     menuPage->refreshAction();
     menuPage->syncAssignablesFromState();
     const auto scaleName = processorRef.isCustomTuningActive() ? processorRef.getTuningName() : juce::String();
@@ -653,11 +688,18 @@ void JC303Editor::timerCallback()
     }
 
     // Modifica per aggiornare tastiera Start
-    //updateKeyboardForSelectedStep();
     if (playing)
         updateKeyboardForStep(currentStep);
     else
         updateKeyboardForSelectedStep();
+
+    // A host can load a preset from another bank (CLAP's preset-load), which switches the bank
+    // under the window: list the new bank's presets, as the window's own bank switch does.
+    if (currentPresetBank() != shownPresetBank)
+    {
+        shownPresetBank = currentPresetBank();
+        menuPage->refreshPresetOptions();
+    }
 }
     // Modifica per aggiornare tastiera Start
 void JC303Editor::updateKeyboardForStep(int step)
@@ -874,23 +916,23 @@ void JC303Editor::setControlsLayout()
     pair<int, int> displayMenuLocation = {60, 210};
 
     // generative sequencer controls (top row, left to right)
-    pair<int, int> seqPlayButtonLocation = {470, 340};
-    pair<int, int> seqClearButtonLocation = {535, 340};
-    pair<int, int> seqRecButtonLocation = {578, 340};
-    pair<int, int> seqRestButtonLocation = {621, 340};
+    pair<int, int> seqPlayButtonLocation = {470, 350};
+    pair<int, int> seqClearButtonLocation = {535, 350};
+    pair<int, int> seqRecButtonLocation = {578, 350};
+    pair<int, int> seqRestButtonLocation = {621, 350};
 
-    pair<int, int> seqGenerateButtonLocation = {45, 348};
-    pair<int, int> seqGenerativeFillLocation = {89, 350};
-    pair<int, int> seqGenerativeAccentProbabilityLocation = {129, 350};
-    pair<int, int> seqGenerativeSlideProbabilityLocation = {169, 350};
-    pair<int, int> seqGenerativeTieProbabilityLocation = {209, 350};
-    pair<int, int> numberOfTonesLocation = {249, 350};
-    pair<int, int> lowerNoteLocation = {289, 350};
-    pair<int, int> rangeNoteLocation = {329, 350};
+    pair<int, int> seqGenerateButtonLocation = {45, 358};
+    pair<int, int> seqGenerativeFillLocation = {89, 360};
+    pair<int, int> seqGenerativeAccentProbabilityLocation = {129, 360};
+    pair<int, int> seqGenerativeSlideProbabilityLocation = {169, 360};
+    pair<int, int> seqGenerativeTieProbabilityLocation = {209, 360};
+    pair<int, int> numberOfTonesLocation = {249, 360};
+    pair<int, int> lowerNoteLocation = {289, 360};
+    pair<int, int> rangeNoteLocation = {329, 360};
 
     //pair<int, int> seqLengthLocation = {200, 390};
 
-    pair<int, int> keyboardLocation = {672, 325};
+    pair<int, int> keyboardLocation = {672, 335};
 
     // LFO controls
     //pair<int, int> lfoDepthLocation = {680, 20};
@@ -904,13 +946,13 @@ void JC303Editor::setControlsLayout()
     const int switchStepHeight =  45;
     const int switchStepGap =  8;
     const int switchStepX0 =  44;   // x of the first step toggle
-    const int stepToggleY =  421;
+    const int stepToggleY =  434;
     const int ledWidth = switchStepWidth;
     const int ledHeight = ledWidth * 34 / 62;
     const int ledY = stepToggleY - ledHeight - 1;   // just above the step toggles
     const int microButtonHeight =  14;
     const int microButtonGap    =  2;
-    const int accentButtonY     = 468;   // just below the step toggles
+    const int accentButtonY     = stepToggleY + switchStepHeight + microButtonGap;   // just below the step toggles
     const int slideButtonY      = accentButtonY + (microButtonHeight + microButtonGap);
     // menu navigation controls (top row), same width/aspect as the step selector
     // buttons: width = switchStepWidth, height keeps the step-selector art frame
@@ -971,7 +1013,8 @@ void JC303Editor::setControlsLayout()
     overdriveDryWetSlider->setBounds(overdriveDryWetLocation.first, overdriveDryWetLocation.second, sliderMediumSize, sliderMediumSize);
     switchOverdriveButton->setBounds(overdriveSwitchLocation.first, overdriveSwitchLocation.second, switchWidth, switchHeight);
     //ledOverdriveButton ->setBounds(overdriveLedLocation.first, overdriveLedLocation.second, ledWidth, ledHeight);
-    menuPage->setBounds(displayMenuLocation.first, displayMenuLocation.second, displayMenuWidth, selectModelHeight);
+    if (menuPage != nullptr)   // resized() must not outlive the page during teardown
+        menuPage->setBounds(displayMenuLocation.first, displayMenuLocation.second, displayMenuWidth, selectModelHeight);
 
     // shared single-octave keyboard
     seqKeyboard->setBounds(keyboardLocation.first, keyboardLocation.second, 210, 66);
