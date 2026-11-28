@@ -2,6 +2,9 @@
 
 #include <JuceHeader.h>
 
+#include <array>
+#include <map>
+
 #include <clap-juce-extensions/clap-juce-extensions.h>
 
 // Open303
@@ -292,6 +295,12 @@ public:
     juce::String getTuningName() const { const juce::ScopedLock sl (stateLock); return juce::String (tuningState.getName()); }
     bool isCustomTuningActive() const  { const juce::ScopedLock sl (stateLock); return tuningState.isCustom(); }
 
+    void midiLearnStart (const juce::String& paramID);
+    void midiLearnCancel();
+    juce::String getMidiLearnTarget() const;
+    int  getMappedCC (const juce::String& paramID) const;   // -1 = nessuno
+    void clearCCMapping (const juce::String& paramID);
+    void resetCCMappingToDefaults();
 private:
     void renderMidi  (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages);
     void render303   (juce::AudioBuffer<float>& buffer, int beginSample, int endSample);
@@ -490,6 +499,11 @@ private:
     std::atomic<int> _pendingSeqSyncMode { -1 };      // sync mode the host must be told about, -1 = none
     std::atomic<int> _pendingProgram { -1 };          // program change awaiting the message thread
 
+    void applyPendingCCs();
+    std::array<std::atomic<int>, 128> _pendingCC;   // thread audio -> message thread, -1 = niente
+    mutable juce::CriticalSection ccMapLock;        // mai preso dal thread audio
+    std::map<int, juce::String> ccMap;              // CC -> ID parametro
+    juce::String midiLearnParam;                    // parametro in attesa di un CC
     //==============================================================================
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (JC303)
 };
