@@ -412,7 +412,10 @@ namespace rosic
     double getCutoff() const { return cutoff; }
 
     /** Returns the cutoff the diode filter got on the last sample, after smoothing and modulation (for inspection). */
-    double getFilterCutoff() const { return diodeFilter.getCutoff(); }
+    double getFilterCutoff() const
+    {
+      return currentFilterType == dfl::FILTER_DIODE ? diodeFilter.getCutoff() : clip(instFilterCutoff, 200.0, 20000.0);
+    }
 
     /** Returns the filter's resonance amount (in percent) */
     double getResonance() const { return filter.getResonance(); }
@@ -557,6 +560,7 @@ namespace rosic
     OnePoleFilter             highpass1, highpass2, allpass;
     OnePoleFilter             diodeInputCoupling;   // the diode models' VCF input coupling, instead of highpass1
     BiquadFilter              notch;
+    double                    instFilterCutoff = 1000.0;   // the modulated cutoff, for getFilterCutoff
     EllipticQuarterBandFilter antiAliasFilter;
     AcidSequencer             sequencer;
     dfl::LFO                  lfo;
@@ -1173,8 +1177,13 @@ namespace rosic
     double smoothedCutoff = exp2(cutoffSmoother.getSample(log2(cutoff)));
     double instCutoff = smoothedCutoff * (1.0 + muteMorph * (muteCutoffFactor - 1.0));  // mute: darker tone
     instCutoff *= pow(2.0, tmp1+tmp2+mod.cutoffOctaves);
-    filter.setCutoff(instCutoff);
-    diodeFilter.setCutoff(instCutoff);
+    // TeeBee and Diode recalculate their coefficients on every change: only the active one follows (a model switch
+    // resets the filters, and the next sample sets the new model's cutoff before it runs); the others only store it
+    instFilterCutoff = instCutoff;
+    if( currentFilterType == dfl::FILTER_TEEBEE )
+      filter.setCutoff(instCutoff);
+    else if( currentFilterType == dfl::FILTER_DIODE )
+      diodeFilter.setCutoff(instCutoff);
     ms20Filter.setCutoff(instCutoff);
     junoFilter.setCutoff(instCutoff);
     waspFilter.setCutoff(instCutoff);

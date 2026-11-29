@@ -7,6 +7,7 @@
 
 // standard-library includes:
 #include <stdlib.h>
+#include <array>
 #include <cmath>
 #include <cstring>    // math_approx.hpp's bit_cast uses std::memcpy
 #include <algorithm>  // math_approx.hpp uses std::max/std::min unqualified
@@ -195,7 +196,9 @@ namespace dfl
     // others:
 
     /** Causes the filter to re-calculate the coefficients. */
-    INLINE void calculateCoefficients();
+    INLINE void calculateCoefficients();       // all of them (any setter but the cutoff)
+    INLINE void updateStaticCoefficients();    // the part that does not follow the cutoff
+    INLINE void updateCutoffCoefficients();    // the part that does (setCutoff)
 
     /** Implements the waveshaping nonlinearity. */
     INLINE double shape(double x);
@@ -285,6 +288,12 @@ namespace dfl
     // network only change the shared denominator.
     double tapMix[5][5] = {};
     double tapW[5] = {};
+    double tapRho = 0.0;          // the rho of the last cutoff update, for a deferred updateTapMix
+    bool   tapMixStale = true;    // tapMix / tapW lag the cutoff (not computed in LP)
+    double loadGl = 0.0;          // the coupling pole's prewarped rate (updateStaticCoefficients)
+    int    knAi = 0, knFi = 0;    // the K table's pot and Filter Feedback cells and fractions (updateStaticCoefficients)
+    double knAf = 0.0, knFf = 0.0;
+    static constexpr double KN_AN[7] = { 0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0 };   // the K table's pot axis
     void updateTapMix(double rho);
 
     // Static BP / HP output gains (relative to LP) so the pure modes sit near LP loudness on a saw at a typical
@@ -480,7 +489,7 @@ namespace dfl
         cutoff = newCutoff;
 
       if( updateCoefficients == true )
-        calculateCoefficients();
+        updateCutoffCoefficients();
     }
   }
 
@@ -495,25 +504,96 @@ namespace dfl
 
   INLINE void DiodeLadderFilter::calculateCoefficients()
   {
+    updateStaticCoefficients();
+    updateCutoffCoefficients();
+  }
+
+  INLINE void DiodeLadderFilter::updateStaticCoefficients()
+  {
+    // everything that does not follow the cutoff (the envelope modulates it every sample): sample rate, Filter
+    // Feedback, resonance pot, drive, quality
+    envA = 1.0 - std::exp(-1000.0 / (TENSION_ENV_MS * sampleRate));
+    unMeanA = 1.0 - std::exp(-2.0 * M_PI * UN_MEAN_HZ / sampleRate);
+    loadGl = std::tan(PI * std::min(getCouplingPoleHz(), 0.45 * sampleRate) / sampleRate);
+    loadA = loadGl / (1.0 + loadGl);
+
+    // the coupling network (Filter Feedback knob, see NET_POLE)
+    for (int i = 0; i < NET_N; ++i)
+    {
+      const double p = NET_POLE[i] * (i == 0 ? feedbackHpFreq / 115.0 : 1.0);
+      const double gn = std::tan(std::min(0.5 * p / sampleRate, 1.4));
+      netA[i] = gn / (1.0 + gn);
+    }
+    shelfRatio = NET_SHELF_ZERO / NET_POLE[NET_N - 1];
+
+    const double pot = getResonancePot();
+    int ai = 0; while (ai < 5 && KN_AN[ai + 1] < pot) ++ai;
+    knAi = ai;
+    knAf = std::clamp((pot - KN_AN[ai]) / (KN_AN[ai + 1] - KN_AN[ai]), 0.0, 1.0);
+    static const double FN[3] = { 57.5, FEEDBACK_DEFAULT, 268.0 };
+    const double lf = std::log(std::clamp(feedbackHpFreq, FN[0], FN[2]));
+    knFi = (lf < std::log(FN[1])) ? 0 : 1;
+    knFf = (lf - std::log(FN[knFi])) / (std::log(FN[knFi + 1]) - std::log(FN[knFi]));
+
+    // Drive level compensation (see DT_* above)
+    {
+      static const double DN[DT_DRIVE_N] = { -3.0, 0.0, 4.5, 9.0, 12.5, 16.0 };
+      static const double RN[DT_RES_N]   = { 0.0, 0.6245, 0.9235, 1.0 };
+      static const double DT[2][2][DT_RES_N][DT_DRIVE_N] = {
+        // Standard
+        { { { 0.00, 0.29, -0.25, 1.03, 3.22, 5.94 },
+            { 0.00, 0.05, -1.75, -3.38, -4.21, -3.55 },
+            { 0.00, 0.09, -1.52, -3.16, -4.47, -5.49 },
+            { 0.00, 0.45, -0.29, -1.52, -2.79, -4.03 } },
+          { { 0.00, 0.35, 0.23, 2.49, 5.24, 7.94 },
+            { 0.00, 0.62, 2.03, 4.24, 5.81, 8.42 },
+            { 0.00, 0.77, 2.79, 5.82, 7.74, 9.58 },
+            { 0.00, 1.25, 3.97, 7.36, 8.72, 9.39 } } },
+        // Hi-Fi
+        { { { 0.00, 0.22, -0.67, 0.61, 3.65, 7.71 },
+            { 0.00, 0.05, -1.77, -3.44, -3.82, -0.22 },
+            { 0.00, 0.09, -1.53, -3.18, -4.34, -1.87 },
+            { 0.00, 0.44, -0.29, -1.52, -2.89, -2.37 } },
+          { { 0.00, 0.35, 0.23, 2.49, 5.24, 7.94 },
+            { 0.00, 0.61, 2.03, 4.30, 5.65, 8.18 },
+            { 0.00, 0.76, 2.74, 5.70, 7.19, 7.37 },
+            { 0.00, 1.23, 3.90, 7.06, 6.91, 9.43 } } } };
+      int di = 0; while (di < DT_DRIVE_N - 2 && DN[di + 1] < drive) ++di;
+      const double df = std::clamp((drive - DN[di]) / (DN[di + 1] - DN[di]), 0.0, 1.0);
+      const double rr = std::min(std::max(resonance, 0.0), 1.0);
+      int ri = 0; while (ri < DT_RES_N - 2 && RN[ri + 1] < rr) ++ri;
+      const double rf = (rr - RN[ri]) / (RN[ri + 1] - RN[ri]);
+      for (int m = 0; m < 2; ++m)
+      {
+        const auto& T = DT[hiFi ? 1 : 0];
+        const double a = T[m][ri][di]     + df * (T[m][ri][di + 1]     - T[m][ri][di]);
+        const double b = T[m][ri + 1][di] + df * (T[m][ri + 1][di + 1] - T[m][ri + 1][di]);
+        driveTrim[m] = pow(10.0, (a + rf * (b - a)) / 20.0);
+      }
+    }
+  }
+
+  INLINE void DiodeLadderFilter::updateCutoffCoefficients()
+  {
     // Bilinear transform, prewarped at the cutoff (the resonant peak) rather than the stage rate, so the peak
     // frequency does not depend on the sample rate (stage rate tuned to the circuit's ladder core, see CUTOFF_TUNING)
     double gCoeff = CUTOFF_TUNING * tan(PI * cutoff / sampleRate);
-    envA = 1.0 - std::exp(-1000.0 / (TENSION_ENV_MS * sampleRate));
-    unMeanA = 1.0 - std::exp(-2.0 * M_PI * UN_MEAN_HZ / sampleRate);
     double gp1 = 1.0 + gCoeff;
 
     // Q21 loading on stage 4 (see LOAD_KAPPA): rate g (1 + kappa rho), input (a4 lp3 + kappa rho w) / (1 + kappa rho),
     // w = (gl lp4 + loadState) / (1 + gl) solved with it. rho = gl / g is the coupling pole over the stage rate in the
     // discrete domain, so the tap relations (updateTapMix) hold exactly.
-    const double gl = std::tan(PI * std::min(getCouplingPoleHz(), 0.45 * sampleRate) / sampleRate);
+    const double gl = loadGl;
     const double rho = gl / gCoeff;
     loadKR = LOAD_KAPPA * rho;
     const double g4 = gCoeff * (1.0 + loadKR);
     alpha4 = g4 / (1.0 + g4);
-    loadA = gl / (1.0 + gl);
     const double den4 = 1.0 + g4 - gCoeff * loadKR * loadA;
     loadSGain = gCoeff * loadKR / (1.0 + gl);
-    updateTapMix(rho);
+    // the BP / HP tap weights (25 divisions) are only read above LP: there, or when the mode first leaves LP
+    tapRho = rho;
+    if (mode > 0.0) updateTapMix(rho);
+    else tapMixStale = true;
 
     // Calculate "Big G" coefficients (feedback path gains)
     G4 = 0.5 * gCoeff / den4;
@@ -561,15 +641,7 @@ namespace dfl
     // KNC is the measured self-oscillation threshold (growth test, native_solver) at the Filter Feedback nodes
     // 57.5 / 79 / 268 Hz (knob 1.0 / default / 0; Open303 maps the knob). The knob stops at Q21 beta about 500:
     // beyond it the coupling network's ~7 Hz mode motorboats at high resonance (SPICE: beta 800 at full pot).
-    for (int i = 0; i < NET_N; ++i)
-    {
-      const double p = NET_POLE[i] * (i == 0 ? feedbackHpFreq / 115.0 : 1.0);
-      const double gn = std::tan(std::min(0.5 * p / sampleRate, 1.4));
-      netA[i] = gn / (1.0 + gn);
-    }
-    shelfRatio = NET_SHELF_ZERO / NET_POLE[NET_N - 1];
     static const double CN[11] = { 300, 500, 800, 1000, 2000, 3000, 5000, 8000, 12000, 16000, 20000 };
-    static const double AN[7]  = { 0.0, 0.2, 0.4, 0.6, 0.8, 0.9, 1.0 };
     static const double KNT[11][7] = {
       { 0, 3.438, 7.573, 8.984, 12.574, 14.438, 16.671 },
       { 0, 3.198, 6.025, 8.883, 12.397, 14.466, 16.893 },
@@ -586,64 +658,24 @@ namespace dfl
       { 27.171, 22.849, 20.567, 19.830, 18.391, 17.921, 17.549, 17.341, 17.225, 17.166, 17.130 },
       { 30.769, 24.833, 21.745, 20.754, 18.835, 18.214, 17.722, 17.448, 17.295, 17.219, 17.172 },
       { 59.998, 45.040, 33.247, 29.640, 22.947, 20.876, 19.280, 18.405, 17.922, 17.681, 17.535 } };
-    const double pot = getResonancePot();
     double lc = std::log(std::clamp(cutoff, CN[0], CN[10]));
-    int ci = 0; while (ci < 9 && std::log(CN[ci + 1]) < lc) ++ci;
-    const double cf = (lc - std::log(CN[ci])) / (std::log(CN[ci + 1]) - std::log(CN[ci]));
-    int ai = 0; while (ai < 5 && AN[ai + 1] < pot) ++ai;
-    const double af = std::clamp((pot - AN[ai]) / (AN[ai + 1] - AN[ai]), 0.0, 1.0);
+    static const auto LOG_CN = [] { std::array<double, 11> l {}; for (int i = 0; i < 11; ++i) l[(size_t)i] = std::log(CN[i]); return l; }();
+    int ci = 0; while (ci < 9 && LOG_CN[(size_t)ci + 1] < lc) ++ci;
+    const double cf = (lc - LOG_CN[(size_t)ci]) / (LOG_CN[(size_t)ci + 1] - LOG_CN[(size_t)ci]);
+    const int ai = knAi; const double af = knAf;
     auto at = [&](int c) { return KNT[c][ai] + af * (KNT[c][ai + 1] - KNT[c][ai]); };
     double effK = loopGainTrim * (at(ci) + cf * (at(ci + 1) - at(ci)));
-    static const double FN[3] = { 57.5, FEEDBACK_DEFAULT, 268.0 };
-    const double lf = std::log(std::clamp(feedbackHpFreq, FN[0], FN[2]));
-    const int fi = (lf < std::log(FN[1])) ? 0 : 1;
-    const double ff = (lf - std::log(FN[fi])) / (std::log(FN[fi + 1]) - std::log(FN[fi]));
+    const int fi = knFi; const double ff = knFf;
     auto kcAt = [&](int h) { return KNC[h][ci] + cf * (KNC[h][ci + 1] - KNC[h][ci]); };
     // the cap rises with a trim above 1 (a hot unit may self-oscillate); below 1 the trim only lowers K
     effK = std::min(effK, K_MARGIN * std::max(loopGainTrim, 1.0) * (kcAt(fi) + ff * (kcAt(fi + 1) - kcAt(fi))));
     K = effK;
     logLoopGain = std::log1p(effK);
-
-    // Drive level compensation (see DT_* above)
-    {
-      static const double DN[DT_DRIVE_N] = { -3.0, 0.0, 4.5, 9.0, 12.5, 16.0 };
-      static const double RN[DT_RES_N]   = { 0.0, 0.6245, 0.9235, 1.0 };
-      static const double DT[2][2][DT_RES_N][DT_DRIVE_N] = {
-        // Standard
-        { { { 0.00, 0.29, -0.25, 1.03, 3.22, 5.94 },
-            { 0.00, 0.05, -1.75, -3.38, -4.21, -3.55 },
-            { 0.00, 0.09, -1.52, -3.16, -4.47, -5.49 },
-            { 0.00, 0.45, -0.29, -1.52, -2.79, -4.03 } },
-          { { 0.00, 0.35, 0.23, 2.49, 5.24, 7.94 },
-            { 0.00, 0.62, 2.03, 4.24, 5.81, 8.42 },
-            { 0.00, 0.77, 2.79, 5.82, 7.74, 9.58 },
-            { 0.00, 1.25, 3.97, 7.36, 8.72, 9.39 } } },
-        // Hi-Fi
-        { { { 0.00, 0.22, -0.67, 0.61, 3.65, 7.71 },
-            { 0.00, 0.05, -1.77, -3.44, -3.82, -0.22 },
-            { 0.00, 0.09, -1.53, -3.18, -4.34, -1.87 },
-            { 0.00, 0.44, -0.29, -1.52, -2.89, -2.37 } },
-          { { 0.00, 0.35, 0.23, 2.49, 5.24, 7.94 },
-            { 0.00, 0.61, 2.03, 4.30, 5.65, 8.18 },
-            { 0.00, 0.76, 2.74, 5.70, 7.19, 7.37 },
-            { 0.00, 1.23, 3.90, 7.06, 6.91, 9.43 } } } };
-      int di = 0; while (di < DT_DRIVE_N - 2 && DN[di + 1] < drive) ++di;
-      const double df = std::clamp((drive - DN[di]) / (DN[di + 1] - DN[di]), 0.0, 1.0);
-      const double rr = std::min(std::max(resonance, 0.0), 1.0);
-      int ri = 0; while (ri < DT_RES_N - 2 && RN[ri + 1] < rr) ++ri;
-      const double rf = (rr - RN[ri]) / (RN[ri + 1] - RN[ri]);
-      for (int m = 0; m < 2; ++m)
-      {
-        const auto& T = DT[hiFi ? 1 : 0];
-        const double a = T[m][ri][di]     + df * (T[m][ri][di + 1]     - T[m][ri][di]);
-        const double b = T[m][ri + 1][di] + df * (T[m][ri + 1][di + 1] - T[m][ri + 1][di]);
-        driveTrim[m] = pow(10.0, (a + rf * (b - a)) / 20.0);
-      }
-    }
   }
 
   INLINE void DiodeLadderFilter::updateTapMix(double rho)
   {
+    tapMixStale = false;
     // taps j = un, lp1, lp2, lp3, lp4 as P[j](p) lp4 + c[j] w; P[j][d] is the p^d coefficient, degree 4 - j
     const double lam = loadKR;
     double P[5][5] = {}, c[5] = {};
@@ -972,6 +1004,7 @@ namespace dfl
       stepShadow(un, fmMod, ys, tapLoadW);
       for (int k = 0; k < 4; ++k) taps[k + 1] = ys[k];
     }
+    if (mode > 0.0 && tapMixStale) updateTapMix(tapRho);
     auto pk = [&](int k)
     {
       if (k == 0) return lp4;   // the LP term is the ladder's own output (Hi-Fi: the nonlinear one)
