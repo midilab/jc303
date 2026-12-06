@@ -412,7 +412,10 @@ namespace rosic
     double getCutoff() const { return cutoff; }
 
     /** Returns the cutoff the diode filter got on the last sample, after smoothing and modulation (for inspection). */
-    double getFilterCutoff() const { return diodeFilter.getCutoff(); }
+    double getFilterCutoff() const
+    {
+      return currentFilterType == dfl::FILTER_DIODE ? diodeFilter.getCutoff() : clip(instFilterCutoff, 200.0, 20000.0);
+    }
 
     /** Returns the filter's resonance amount (in percent) */
     double getResonance() const { return filter.getResonance(); }
@@ -511,6 +514,14 @@ namespace rosic
     /** Renders numSamples output samples through the pre-VCA insert, in chunks of maxBlockSize. */
     void renderBlock(double* out, int numSamples);
 
+    /** Asleep: the amp envelope has been released and silent (below 1e-7) for 0.1 s, so the oscillators, filters and
+        oversampling stop and the output is exact zeros; the sequencer, envelopes and modulation keep running. The next
+        note wakes it with the filters at rest. */
+    bool isAsleep() const { return asleep; }
+
+    /** The filter model being rendered (a switch completes after its crossfade). */
+    dfl::FilterType getActiveFilterType() const { return currentFilterType; }
+
     static const int maxBlockSize = 64;
 
     //-----------------------------------------------------------------------------------------------
@@ -557,6 +568,7 @@ namespace rosic
     OnePoleFilter             highpass1, highpass2, allpass;
     OnePoleFilter             diodeInputCoupling;   // the diode models' VCF input coupling, instead of highpass1
     BiquadFilter              notch;
+    double                    instFilterCutoff = 1000.0;   // the modulated cutoff, for getFilterCutoff
     EllipticQuarterBandFilter antiAliasFilter;
     AcidSequencer             sequencer;
     dfl::LFO                  lfo;
@@ -633,7 +645,11 @@ namespace rosic
     }
 
     /** Pushes a resonance percentage (0..100) to both filters. */
-    void applyResonance(double percent);
+    void applyResonance(double percent, bool perSample = false);   // perSample: renderPreVca sets the cutoff next
+    /** The resonance to one filter model (applyResonance's value); deferDiode leaves the diode's coefficients to the
+        next setCutoff. */
+    void applyFilterResonance(int type, bool deferDiode = false);
+    double appliedResonance = 0.0;   // percent, the last applyResonance
     void applyFilterFmDepth(double depth)
     {
       diodeFilter.setFilterFmDepth(depth);
@@ -780,6 +796,10 @@ namespace rosic
     bool   idle;             // flag to indicate that we have currently nothing to do in getSample
     bool   currentNoteReverse; // reversed flag of the note (or legato group) currently sounding
     double reverseNoteMorph; // smoothed 0..1 per-note reverse amount (click-free switching)
+    bool   asleep = false;   // see isAsleep
+    int    quietSamples = 0, sleepSamples = 4410;
+    void   wake();
+    void   updateFilterCutoffs(double cutoff);
     bool   currentNoteMuted; // flag indicating the current note is muted (shorter gate, darker, quieter)
 
     // TT-303 mute parameters
@@ -876,7 +896,23 @@ namespace rosic
 
     double ampGain, volumeGain;
     double tmp = renderPreVca(ampGain, volumeGain);
-    return applyVca(tmp, ampGain, volumeGain);
+    return asleep ? 0.0 : applyVca(tmp, ampGain, volumeGain);
+  }
+
+  // TeeBee and Diode recalculate their coefficients on every change: only the active one follows (a model switch
+  // resets the filters, and the next sample sets the new model's cutoff before it runs); the others only store it
+  INLINE void Open303::updateFilterCutoffs(double cutoff)
+  {
+    if( currentFilterType == dfl::FILTER_TEEBEE )
+      filter.setCutoff(cutoff);
+    else if( currentFilterType == dfl::FILTER_DIODE )
+      diodeFilter.setCutoff(cutoff);
+    ms20Filter.setCutoff(cutoff);
+    junoFilter.setCutoff(cutoff);
+    waspFilter.setCutoff(cutoff);
+    semFilter.setCutoff(cutoff);
+    hornetFilter.setCutoff(cutoff);
+    arpFilter.setCutoff(cutoff);
   }
 
   INLINE double Open303::renderPreVca(double& ampGain, double& volumeGain)
@@ -1082,7 +1118,7 @@ namespace rosic
     lfoOverdriveMod = mod.overdrive;
     if( mod.resonanceOn || resonanceModActive )
     {
-      applyResonance(std::max(0.0, std::min(100.0, baseResonance + mod.resonance)));
+      applyResonance(std::max(0.0, std::min(100.0, baseResonance + mod.resonance)), true);
       resonanceModActive = mod.resonanceOn;
     }
     if( mod.filterFmOn || fmModActive )
@@ -1173,14 +1209,9 @@ namespace rosic
     double smoothedCutoff = exp2(cutoffSmoother.getSample(log2(cutoff)));
     double instCutoff = smoothedCutoff * (1.0 + muteMorph * (muteCutoffFactor - 1.0));  // mute: darker tone
     instCutoff *= pow(2.0, tmp1+tmp2+mod.cutoffOctaves);
-    filter.setCutoff(instCutoff);
-    diodeFilter.setCutoff(instCutoff);
-    ms20Filter.setCutoff(instCutoff);
-    junoFilter.setCutoff(instCutoff);
-    waspFilter.setCutoff(instCutoff);
-    semFilter.setCutoff(instCutoff);
-    hornetFilter.setCutoff(instCutoff);
-    arpFilter.setCutoff(instCutoff);
+    instFilterCutoff = instCutoff;
+    if( !asleep )
+      updateFilterCutoffs(instCutoff);
 
     // amplitude contour: crossfade the forward amp envelope with the reversed swell.
     double ampFwd    = ampEnv.getSample();
@@ -1189,6 +1220,27 @@ namespace rosic
     if( ampEnv.isNoteOn() )
       ampEnvOut += 0.45*mainEnvOut + instAccentGain*4.0*mainEnvOut;
     ampEnvOut = ampDeClicker.getSample(ampEnvOut);
+
+    // sleep (isAsleep): the amp envelope released and silent for 0.1 s; the output is proportional to it
+    if( !ampEnv.isNoteOn() && ampEnvOut < 1e-7 )
+    {
+      if( !asleep && ++quietSamples >= sleepSamples )
+        asleep = true;
+    }
+    else
+      quietSamples = 0;
+    if( asleep )
+    {
+      if( pendingFilterType != currentFilterType )   // no crossfade needed in silence
+      {
+        currentFilterType = pendingFilterType;
+        applyFilterResonance(currentFilterType);
+        switchGain = 1.0;
+      }
+      ampGain    = 0.0;
+      volumeGain = 0.0;
+      return 0.0;
+    }
 
     // oversampled calculations:
     double tmp;
@@ -1256,6 +1308,7 @@ namespace rosic
       {
         switchGain = 0.0;
         currentFilterType = pendingFilterType;
+        applyFilterResonance(currentFilterType);
         resetFilters();
       }
     }
